@@ -1,0 +1,1 @@
+const fs=require("fs");fs.writeFileSync("_enc.dat", Buffer.from("IyBSYWlsVGVsIFRBL0RBIEdlbmVyYXRvcgo=", "base64"));

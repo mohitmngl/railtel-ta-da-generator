@@ -7,14 +7,102 @@ import { db } from './db.js';
 import ExcelJS from 'exceljs';
 import { Document, Packer, Paragraph, TextRun, Table, TableRow, TableCell,
          Header, Footer, AlignmentType, HeadingLevel, BorderStyle, WidthType,
-         ShadingType, PageNumber, PageBreak } from 'docx';
+         ShadingType, VerticalAlign, PageNumber, PageBreak } from 'docx';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// ========== Structured Logging ==========
+const LOG_DIR = path.join(__dirname, '..', 'logs');
+const CRASH_LOG = path.join(LOG_DIR, 'backend-crash.log');
+
+function ensureLogDir() {
+  if (!fs.existsSync(LOG_DIR)) fs.mkdirSync(LOG_DIR, { recursive: true });
+}
+ensureLogDir();
+
+function logToFile(tag, message, meta = {}) {
+  const entry = {
+    timestamp: new Date().toISOString(),
+    tag,
+    message,
+    ...meta,
+  };
+  const line = JSON.stringify(entry) + '\n';
+  try { fs.appendFileSync(CRASH_LOG, line); } catch (e) { /* swallow log write errors */ }
+}
+
+function logRequest(req, res, next) {
+  const start = Date.now();
+  res.on('finish', () => {
+    const ms = Date.now() - start;
+    const entry = {
+      timestamp: new Date().toISOString(),
+      method: req.method,
+      path: req.path,
+      status: res.statusCode,
+      latencyMs: ms,
+      query: req.query,
+      hasBody: !!req.body && Object.keys(req.body).length > 0,
+    };
+    // Log all requests for crash correlation; also write errors to crash log
+    console.log('[HTTP]', JSON.stringify(entry));
+    if (res.statusCode >= 500) {
+      logToFile('HTTP_ERROR', 'Server error response', entry);
+    }
+    if (ms > 5000) {
+      logToFile('SLOW_REQUEST', 'Request exceeded 5s threshold', entry);
+    }
+  });
+  next();
+}
+
+// Prevent the server from silently crashing
+process.on('uncaughtException', (err) => {
+  const meta = {
+    stack: err.stack,
+    message: err.message,
+  };
+  console.error('[FATAL] Uncaught exception:', err);
+  logToFile('UNCAUGHT_EXCEPTION', err.message, meta);
+  // Give logs time to flush before exiting
+  setTimeout(() => process.exit(1), 100);
+});
+process.on('unhandledRejection', (reason) => {
+  const meta = {
+    reason: reason instanceof Error ? { message: reason.message, stack: reason.stack } : String(reason),
+  };
+  console.error('[FATAL] Unhandled rejection:', reason);
+  logToFile('UNHANDLED_REJECTION', String(reason), meta);
+  setTimeout(() => process.exit(1), 100);
+});
 
 const app = express();
 
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
+
+// Enhanced request logging + global error handler
+app.use(logRequest);
+
+// Global async error handler (catches errors from async route handlers)
+app.use((err, req, res, next) => {
+  const meta = {
+    method: req.method,
+    path: req.path,
+    query: req.query,
+    stack: err.stack,
+    message: err.message,
+  };
+  console.error('[Route Error]', err);
+  logToFile('ROUTE_ERROR', err.message, meta);
+  res.status(500).json({ error: err.message || 'Internal server error' });
+})
+
+// Health check - log for uptime monitoring
+app.get('/api/health', (req, res) => {
+  logToFile('HEALTH_CHECK', 'Health endpoint hit', { timestamp: new Date().toISOString() });
+  res.json({ status: 'ok', timestamp: Date.now() });
+});
 
 // Serve static files from Vite build
 const distPath = path.join(__dirname, '..', 'dist');
@@ -812,7 +900,7 @@ app.get('/api/reports/attendance', async (req, res) => {
   }
 });
 
-// Covering Letter (Word document)
+// Covering Letter (Word document) — matches reference template format
 app.get('/api/reports/covering-letter', async (req, res) => {
   try {
     const { employeeId, month } = req.query;
@@ -824,21 +912,54 @@ app.get('/api/reports/covering-letter', async (req, res) => {
     const movements = getEmpMovements(employeeId, month);
     const rateConfig = getRateConfigFromDB();
 
-    // Compute totals
-    let totalTA = 0, totalDA = 0, totalConveyance = 0, totalMobile = 0, totalHotel = 0, totalBirthday = 0, totalNHPH = 0;
+    // Compute totals from movements
+    let totalTA = 0, totalDA = 0, totalConveyance = 0, totalHotel = 0, totalNHPH = 0;
     let tourDays = 0;
+    const nhphEntries = [];
     for (const m of movements) {
       const hours = m.useCalculated_hours ? calcHoursOutside(m.departure_time, m.return_time) : m.hours_outside_hq;
       const daBracket = getDABracket(hours, rateConfig.fullDailyDARate);
       const ta = Math.round(m.amount_spent || 0);
       const conveyance = m.conveyance_claimed ? rateConfig.conveyancePerTrip : 0;
+      const hotel = m.hotel_amount || 0;
       totalTA += ta;
       totalDA += daBracket.amount;
       totalConveyance += conveyance;
+      totalHotel += hotel;
       tourDays++;
+      if (m.holiday) {
+        const dateObj = new Date(m.date + 'T00:00:00');
+        const dateStr = dateObj.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: '2-digit' }).toUpperCase();
+        nhphEntries.push(`${rateConfig.nhphPerDay}RS [${dateStr}] ${(m.remarks || 'NH/PH').toUpperCase()}`);
+        totalNHPH += rateConfig.nhphPerDay;
+      }
     }
 
-    const grandTotal = totalTA + totalDA + totalConveyance + totalMobile + totalHotel + totalBirthday + totalNHPH;
+    const mobileTotal = (emp.mobile && Number(emp.mobile) > 0) ? Number(emp.mobile) : 0;
+    const birthdayTotal = 0;
+    const taDaTotal = totalTA + totalDA;
+    const grandTotal = taDaTotal + totalConveyance + mobileTotal + totalHotel + birthdayTotal + totalNHPH;
+
+    function numberToWords(num) {
+      if (num === 0) return 'Zero';
+      if (num < 0) return 'Minus ' + numberToWords(Math.abs(num));
+      const ONES = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve', 'Thirteen', 'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen'];
+      const TENS = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety'];
+      function convertChunk(n) {
+        let words = '';
+        if (n >= 100) { words += ONES[Math.floor(n / 100)] + ' Hundred '; n %= 100; }
+        if (n >= 20) { words += TENS[Math.floor(n / 10)] + ' '; n %= 10; }
+        if (n > 0) { words += ONES[n] + ' '; }
+        return words;
+      }
+      let words = '';
+      if (num >= 10000000) { words += convertChunk(Math.floor(num / 10000000)) + 'Crore '; num %= 10000000; }
+      if (num >= 100000) { words += convertChunk(Math.floor(num / 100000)) + 'Lakh '; num %= 100000; }
+      if (num >= 1000) { words += convertChunk(Math.floor(num / 1000)) + 'Thousand '; num %= 1000; }
+      if (num > 0) { words += convertChunk(num); }
+      return words.trim();
+    }
+
     const monthLabel = new Date(month + '-01').toLocaleString('en-IN', { month: 'long', year: 'numeric' });
     const today = new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'long', year: 'numeric' });
 
@@ -846,86 +967,139 @@ app.get('/api/reports/covering-letter', async (req, res) => {
     const borders = { top: border, bottom: border, left: border, right: border };
     const noBorder = { style: BorderStyle.NONE, size: 0 };
     const noBorders = { top: noBorder, bottom: noBorder, left: noBorder, right: noBorder };
+    const cellMargins = { top: 60, bottom: 60, left: 100, right: 100 };
 
-    function cell(text, opts = {}) {
-      const { bold, align, width, shading } = opts;
-      const cellOpts = {
-        borders,
-        margins: { top: 60, bottom: 60, left: 100, right: 100 },
-        children: [new Paragraph({ alignment: align || AlignmentType.LEFT, children: [new TextRun({ text: String(text), font: 'Arial', size: 20, bold: !!bold })] })],
-      };
-      if (width) cellOpts.width = { size: width, type: WidthType.DXA };
-      if (shading) cellOpts.shading = { fill: shading, type: ShadingType.CLEAR };
-      return new TableCell(cellOpts);
+    function para(text, opts = {}) {
+      const { bold, size, align, spaceBefore, spaceAfter, font, color } = { size: 20, align: AlignmentType.LEFT, font: 'Arial', ...opts };
+      return new Paragraph({ alignment: align, spacing: { before: spaceBefore || 0, after: spaceAfter || 0 }, children: [new TextRun({ text, bold: bold || false, size, font, color })] });
+    }
+    function boldPara(text, opts = {}) { return para(text, { bold: true, ...opts }); }
+
+    // Header with logo
+    function buildHeader() {
+      const logoPath = path.join(__dirname, 'railtel_logo.jpeg');
+      let headerChildren = [];
+      if (fs.existsSync(logoPath)) {
+        const logoData = fs.readFileSync(logoPath);
+        headerChildren.push(new Paragraph({ alignment: AlignmentType.CENTER, spacing: { before: 0, after: 100 }, children: [new ImageRun({ type: 'jpeg', data: logoData, transformation: { width: 120, height: 90 }, altText: { title: 'RailTel Logo', description: 'RailTel Corporation of India Ltd logo', name: 'railtel_logo' } })] }));
+      }
+      headerChildren.push(
+        new Paragraph({ alignment: AlignmentType.CENTER, spacing: { before: 0, after: 0 }, children: [new TextRun({ text: 'रेलटेल', font: 'Arial', size: 28, bold: true, color: '000000' })] }),
+        new Paragraph({ alignment: AlignmentType.CENTER, spacing: { before: 0, after: 0 }, children: [new TextRun({ text: 'RAILTEL', font: 'Arial', size: 28, bold: true, color: '000000' })] }),
+        new Paragraph({ alignment: AlignmentType.CENTER, spacing: { before: 0, after: 0 }, children: [new TextRun({ text: 'A Government of India Undertaking', font: 'Arial', size: 18, color: '008CBA' })] }),
+        new Paragraph({ alignment: AlignmentType.CENTER, spacing: { before: 0, after: 200 }, border: { bottom: { style: BorderStyle.SINGLE, size: 6, color: '008CBA', space: 1 } }, children: [] })
+      );
+      return new Header({ children: headerChildren });
     }
 
+    function buildFooter() {
+      return new Footer({ children: [new Paragraph({ alignment: AlignmentType.CENTER, spacing: { before: 200, after: 0 }, border: { top: { style: BorderStyle.SINGLE, size: 4, color: 'CCCCCC', space: 1 } }, children: [new TextRun({ text: `Generated by RailTel TA/DA Management System | Branch: branch-1-report-generation | Page `, font: 'Arial', size: 16, color: '888888' })] })] });
+    }
+
+    // Info block
+    function buildInfoBlock() {
+      const row = (label, value) => {
+        const labelCell = new TableCell({ borders: noBorders, width: { size: 2400, type: WidthType.DXA }, margins: cellMargins, children: [boldPara(label, { size: 20 })] });
+        const valueCell = new TableCell({ borders: noBorders, width: { size: 6960, type: WidthType.DXA }, margins: cellMargins, children: [para(value, { size: 20 })] });
+        return new TableRow({ children: [labelCell, valueCell] });
+      };
+      return new Table({ width: { size: 9360, type: WidthType.DXA }, columnWidths: [2400, 6960], rows: [
+        row('AGENCY NAME :', 'T&M SERVICES CONSULTING PVT LTD'),
+        row('EMPLOYEE NAME :', emp.fullName.toUpperCase()),
+        row('DESIGNATION:', (emp.designation || '').toUpperCase()),
+        row('PLACE OF POSTING:', (emp.placeOfPosting || '').toUpperCase()),
+        row('DATE OF JOINING IN RAILTEL :', emp.dateOfJoining || ''),
+        row('DATE OF BIRTH :', emp.dateOfBirth || ''),
+      ]});
+    }
+
+    // Claims statement
+    function buildClaimsStatement() {
+      return new Paragraph({ spacing: { before: 200, after: 200 }, children: [
+        new TextRun({ text: `Claims for reimbursement of TA, DA, Conveyance etc for the month of `, font: 'Arial', size: 21 }),
+        new TextRun({ text: monthLabel, font: 'Arial', size: 21, bold: true }),
+        new TextRun({ text: ` are attached for release for payment. The claims at a glance are as under :`, font: 'Arial', size: 21 })
+      ]});
+    }
+
+    // NH/PH note
+    function buildNHNote() {
+      return new Paragraph({ spacing: { before: 100, after: 200 }, children: [
+        new TextRun({ text: `NH/PH is allowed @ Rs. ${rateConfig.nhphPerDay}/- for working on National Holidays and on Public Holidays (PH as circulated by RailTel for the year 2026)`, font: 'Arial', size: 20, italics: true, color: '444444' })
+      ]});
+    }
+
+    // Certification text
+    function buildCertification() {
+      return new Paragraph({ spacing: { before: 200, after: 100 }, children: [
+        new TextRun({ text: 'It is Certified that TADA claims movement ', font: 'Arial', size: 21 }),
+        new TextRun({ text: 'All the above claims are as per ', font: 'Arial', size: 21, bold: true }),
+        new TextRun({ text: 'have been verified as per the Mobi app recording. ', font: 'Arial', size: 21 }),
+        new TextRun({ text: 'Movement recorded in Mobi app System', font: 'Arial', size: 21, bold: true })
+      ]});
+    }
+
+    // Summary table — matches reference template format
+    function buildSummaryTable() {
+      const nhphText = nhphEntries.length > 0 ? nhphEntries.join(' + ') : '-';
+      const row = (label, amount) => {
+        const labelCell = new TableCell({ borders, width: { size: 5850, type: WidthType.DXA }, margins: cellMargins, children: [para(label, { size: 20 })] });
+        const amountCell = new TableCell({ borders, width: { size: 3510, type: WidthType.DXA }, margins: cellMargins, verticalAlign: VerticalAlign.CENTER, children: [para(amount || '-', { size: 20, align: AlignmentType.RIGHT })] });
+        return new TableRow({ children: [labelCell, amountCell] });
+      };
+      const totalRow = (label, amount) => new TableRow({ children: [
+        new TableCell({ borders, width: { size: 5850, type: WidthType.DXA }, margins: cellMargins, shading: { fill: 'E8F0F8', type: ShadingType.CLEAR }, children: [boldPara(label, { size: 22 })] }),
+        new TableCell({ borders, width: { size: 3510, type: WidthType.DXA }, margins: cellMargins, shading: { fill: 'E8F0F8', type: ShadingType.CLEAR }, verticalAlign: VerticalAlign.CENTER, children: [boldPara(amount, { size: 22, align: AlignmentType.RIGHT })] })
+      ]});
+
+      return new Table({ width: { size: 9360, type: WidthType.DXA }, columnWidths: [5850, 3510], rows: [
+        row('TA DA', taDaTotal.toLocaleString('en-IN')),
+        row('Conveyance (including travelling expenses, road mileage etc.)', totalConveyance.toLocaleString('en-IN')),
+        row('Mobile', mobileTotal.toLocaleString('en-IN')),
+        row('Hotel', totalHotel.toLocaleString('en-IN')),
+        row('Birthday', birthdayTotal.toLocaleString('en-IN')),
+        row('NH/PH (indicate the dates)', nhphText),
+        totalRow('TOTAL AMOUNT', grandTotal.toLocaleString('en-IN')),
+        totalRow('IN WORDS', numberToWords(grandTotal).toUpperCase() + ' RUPEES ONLY'),
+      ]});
+    }
+
+    // Signature block — 4 columns matching reference template
+    function buildSignatureBlock() {
+      const emptyCell = () => new TableCell({ borders: noBorders, width: { size: 2340, type: WidthType.DXA }, margins: { top: 100, bottom: 20, left: 100, right: 100 }, children: [] });
+      const labelCell = (text) => new TableCell({ borders: noBorders, width: { size: 2340, type: WidthType.DXA }, margins: { top: 100, bottom: 20, left: 100, right: 100 }, children: [para(text, { size: 20, bold: true })] });
+      const sigCell = () => new TableCell({ borders: noBorders, width: { size: 2340, type: WidthType.DXA }, margins: { top: 100, bottom: 20, left: 100, right: 100 }, children: [new Paragraph({ spacing: { before: 0, after: 0 }, border: { bottom: { style: BorderStyle.SINGLE, size: 4, color: '000000', space: 1 } }, children: [] })] });
+
+      return new Table({ width: { size: 9360, type: WidthType.DXA }, columnWidths: [2340, 2340, 2340, 2340], rows: [
+        [labelCell('Checked and verified'), labelCell('Outsource'), labelCell("Employee's"), labelCell('Controlling officer')].map(c => new TableRow({ children: [c] }))[0],
+        [labelCell(''), labelCell(''), labelCell('Name'), labelCell('Signature & Date')].map(c => new TableRow({ children: [c] }))[0],
+        new TableRow({ children: [sigCell(), sigCell(), sigCell(), sigCell()] }),
+        [emptyCell(), emptyCell(), labelCell('sign & Date'), emptyCell()].map(c => new TableRow({ children: [c] }))[0],
+      ]});
+    }
+
+    // Build document matching reference template
     const doc = new Document({
-      styles: {
-        default: { document: { run: { font: 'Arial', size: 22 } } },
-      },
+      styles: { default: { document: { run: { font: 'Arial', size: 21 } } } },
       sections: [{
-        properties: {
-          page: {
-            size: { width: 12240, height: 15840 },
-            margin: { top: 1440, right: 1440, bottom: 1440, left: 1440 }
-          }
-        },
-        headers: {
-          default: new Header({ children: [new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: 'Railtel Corporation of India Ltd.', font: 'Arial', size: 24, bold: true })] })] })
-        },
-        footers: {
-          default: new Footer({ children: [new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: 'Page ', font: 'Arial', size: 18 }), new TextRun({ children: [PageNumber.CURRENT], font: 'Arial', size: 18 })] })] })
-        },
+        properties: { page: { size: { width: 11906, height: 16838 }, margin: { top: 1200, right: 1440, bottom: 1440, left: 1440 } } },
+        headers: { default: buildHeader() },
+        footers: { default: buildFooter() },
         children: [
-          // Date and subject
-          new Paragraph({ alignment: AlignmentType.RIGHT, children: [new TextRun({ text: 'Date: ' + today, font: 'Arial', size: 22 })] }),
-          new Paragraph({ alignment: AlignmentType.LEFT, spacing: { after: 200 }, children: [new TextRun({ text: 'To,', font: 'Arial', size: 22 })] }),
-          new Paragraph({ alignment: AlignmentType.LEFT, children: [new TextRun({ text: 'The General Manager (HR)', font: 'Arial', size: 22 })] }),
-          new Paragraph({ alignment: AlignmentType.LEFT, children: [new TextRun({ text: 'Railtel Corporation of India Ltd.', font: 'Arial', size: 22 })] }),
-          new Paragraph({ alignment: AlignmentType.LEFT, spacing: { after: 200 }, children: [new TextRun({ text: 'Mahalaxmi, Mumbai - 400016', font: 'Arial', size: 22 })] }),
-          new Paragraph({ alignment: AlignmentType.LEFT, spacing: { after: 200 }, children: [new TextRun({ text: 'Sub: Submission of TA/DA Bill for the month of ' + monthLabel + '.', font: 'Arial', size: 22, bold: true })] }),
-          new Paragraph({ alignment: AlignmentType.LEFT, spacing: { after: 200 }, children: [new TextRun({ text: 'Dear Sir/Madam,', font: 'Arial', size: 22 })] }),
-
-          // Body
-          new Paragraph({ alignment: AlignmentType.LEFT, spacing: { after: 120 }, children: [new TextRun({ text: 'I, ' + emp.fullName + ', ' + (emp.designation || 'Employee') + ' (Emp Code: ' + (emp.empCode || '-') + ') posted at ' + (emp.placeOfPosting || '-') + ', hereby submit my TA/DA bill for the month of ' + monthLabel + '.', font: 'Arial', size: 22 })] }),
-          new Paragraph({ alignment: AlignmentType.LEFT, spacing: { after: 120 }, children: [new TextRun({ text: 'The details of the bill are as follows:', font: 'Arial', size: 22 })] }),
-
-          // Summary table
-          new Table({
-            width: { size: 9026, type: WidthType.DXA },
-            columnWidths: [4000, 5026],
-            rows: [
-              new TableRow({ children: [
-                new TableCell({ borders, margins: { top: 60, bottom: 60, left: 100, right: 100 }, width: { size: 4000, type: WidthType.DXA }, shading: { fill: 'D5E8F0', type: ShadingType.CLEAR }, children: [new Paragraph({ children: [new TextRun({ text: 'Particulars', font: 'Arial', size: 20, bold: true })] })] }),
-                new TableCell({ borders, margins: { top: 60, bottom: 60, left: 100, right: 100 }, width: { size: 5026, type: WidthType.DXA }, shading: { fill: 'D5E8F0', type: ShadingType.CLEAR }, children: [new Paragraph({ children: [new TextRun({ text: 'Amount (Rs.)', font: 'Arial', size: 20, bold: true })] })] }),
-              ] }),
-              ...([
-                ['Total TA Amount', totalTA],
-                ['Total DA Amount', totalDA],
-                ['Total Conveyance', totalConveyance],
-                ['Total Mobile', totalMobile],
-                ['Total Hotel', totalHotel],
-                ['Total Birthday', totalBirthday],
-                ['Total NH/PH', totalNHPH],
-                ['Grand Total', grandTotal],
-              ]).map(([label, val]) => new TableRow({ children: [
-                new TableCell({ borders, margins: { top: 60, bottom: 60, left: 100, right: 100 }, width: { size: 4000, type: WidthType.DXA }, children: [new Paragraph({ children: [new TextRun({ text: label, font: 'Arial', size: 20 })] })] }),
-                new TableCell({ borders, margins: { top: 60, bottom: 60, left: 100, right: 100 }, width: { size: 5026, type: WidthType.DXA }, children: [new Paragraph({ alignment: AlignmentType.RIGHT, children: [new TextRun({ text: 'Rs. ' + val.toLocaleString('en-IN'), font: 'Arial', size: 20 })] })] }),
-              ] })),
-            ]
-          }),
-
-          new Paragraph({ spacing: { after: 120 }, children: [] }),
-          new Paragraph({ alignment: AlignmentType.LEFT, spacing: { after: 120 }, children: [new TextRun({ text: 'Number of tour days: ' + tourDays, font: 'Arial', size: 22 })] }),
-          new Paragraph({ alignment: AlignmentType.LEFT, spacing: { after: 120 }, children: [new TextRun({ text: 'I certify that the above TA/DA claim is correct and the journeys were performed on Railtel business. No other remuneration has been claimed for the same.', font: 'Arial', size: 22 })] }),
-          new Paragraph({ spacing: { after: 300 }, children: [] }),
-
-          // Signature block
-          new Paragraph({ alignment: AlignmentType.LEFT, children: [new TextRun({ text: 'Yours faithfully,', font: 'Arial', size: 22 })] }),
-          new Paragraph({ spacing: { after: 300 }, children: [] }),
-          new Paragraph({ alignment: AlignmentType.LEFT, children: [new TextRun({ text: emp.fullName, font: 'Arial', size: 22, bold: true })] }),
-          new Paragraph({ alignment: AlignmentType.LEFT, children: [new TextRun({ text: emp.designation || '', font: 'Arial', size: 22 })] }),
-          new Paragraph({ alignment: AlignmentType.LEFT, children: [new TextRun({ text: 'Emp Code: ' + (emp.empCode || '-'), font: 'Arial', size: 22 })] }),
+          new Paragraph({ spacing: { before: 200, after: 100 }, children: [] }),
+          buildInfoBlock(),
+          new Paragraph({ spacing: { before: 100, after: 100 }, children: [] }),
+          buildClaimsStatement(),
+          new Paragraph({ spacing: { before: 100, after: 100 }, children: [] }),
+          buildNHNote(),
+          new Paragraph({ spacing: { before: 100, after: 100 }, children: [] }),
+          buildCertification(),
+          new Paragraph({ spacing: { before: 200, after: 100 }, children: [] }),
+          buildSummaryTable(),
+          new Paragraph({ spacing: { before: 300, after: 200 }, children: [] }),
+          buildSignatureBlock(),
+          new Paragraph({ spacing: { before: 200, after: 0 }, children: [] }),
+          new Paragraph({ alignment: AlignmentType.LEFT, spacing: { before: 200, after: 0 }, children: [new TextRun({ text: emp.fullName.toUpperCase(), font: 'Arial', size: 21, bold: true })] }),
         ]
       }]
     });
@@ -964,6 +1138,20 @@ app.put('/api/preferences', (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+// Receive frontend crash reports and persist them to the crash log
+app.post('/api/frontend-crash-report', (req, res) => {
+  const report = req.body;
+  logToFile('FRONTEND_CRASH', report.message || 'Frontend crash', {
+    stack: report.stack,
+    componentStack: report.componentStack,
+    url: report.url,
+    tag: report.tag,
+    timestamp: report.timestamp,
+  });
+  console.error('[Frontend Crash Report]', report);
+  res.json({ received: true });
 });
 
 // SPA fallback

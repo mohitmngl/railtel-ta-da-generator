@@ -1,9 +1,9 @@
 const { spawn } = require('child_process');
 const path = require('path');
 
-const nodeDir = 'C:\\Users\\aryan\\.local\\node\\node-v22.15.0-win-x64';
-const viteCmd = 'C:\\Users\\aryan\\.mario-agent\\workspaces\\mario-workspace\\sessions\\260629-pearl-meteor\\railtel-tada\\node_modules\\.bin\\vite.cmd';
-const projDir = 'C:\\Users\\aryan\\.mario-agent\\workspaces\\mario-workspace\\sessions\\260629-pearl-meteor\\railtel-tada';
+const nodeDir = path.dirname(process.execPath);
+const viteCmd = path.join(__dirname, 'node_modules', '.bin', 'vite.cmd');
+const projDir = __dirname;
 
 const env = {
   ...process.env,

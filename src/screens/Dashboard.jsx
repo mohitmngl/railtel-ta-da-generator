@@ -241,7 +241,7 @@ export default function Dashboard({ onNavigate, selectedEmployeeId, onSelectEmpl
           {/* Legend */}
           <div className="flex flex-wrap items-center gap-4 mb-4">
             <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-              <span className="size-3 rounded-sm bg-muted" /> Draft
+              <span className="size-3 rounded-sm bg-blue-100" /> Draft
             </div>
             <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
               <span className="size-3 rounded-sm bg-blue-200" /> Submitted
@@ -270,8 +270,8 @@ export default function Dashboard({ onNavigate, selectedEmployeeId, onSelectEmpl
               const status = dayClaims.length > 0 ? dayClaims[0].status : 'draft'
 
               const statusStyles = {
-                draft: 'bg-muted text-muted-foreground hover:bg-muted/80',
-                submitted: 'bg-blue-100 text-blue-700 hover:bg-blue-200',
+                draft: 'bg-blue-100 text-blue-700 hover:bg-blue-200',
+                submitted: 'bg-blue-200 text-blue-700 hover:bg-blue-300',
                 reviewed: 'bg-yellow-100 text-yellow-700 hover:bg-yellow-200',
                 approved: 'bg-emerald-100 text-emerald-700 hover:bg-emerald-200',
                 rejected: 'bg-red-100 text-red-700 hover:bg-red-200',

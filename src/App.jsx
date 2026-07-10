@@ -99,7 +99,7 @@ function App() {
                 } catch { return null }
               })()
               return emp ? (
-                <span className="hidden sm:inline-flex items-center gap-2 text-xs text-muted-foreground bg-muted px-3 py-1.5 rounded-full">
+                <span className="hidden sm:inline-flex items-center gap-2 text-xs text-muted-foreground bg-elevated px-3 py-1.5 rounded-full border border-border">
                   <span className="font-medium text-foreground">{emp.fullName}</span>
                   <span className="text-border">|</span>
                   <span>{emp.empCode}</span>

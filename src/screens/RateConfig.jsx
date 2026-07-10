@@ -228,10 +228,10 @@ export default function RateConfig() {
       {status.message && (
         <Alert className={cn(
           status.type === 'success'
-            ? 'border-emerald-200 bg-emerald-50 dark:border-emerald-800 dark:bg-emerald-950/30'
+            ? 'border-emerald-200 bg-emerald-50'
             : 'border-destructive bg-destructive/5'
         )}>
-          <AlertDescription className={cn(status.type === 'success' ? 'text-emerald-800 dark:text-emerald-200' : 'text-destructive')}>
+          <AlertDescription className={cn(status.type === 'success' ? 'text-emerald-800' : 'text-destructive')}>
             {status.type === 'success' ? '\u2713 ' : '\u2717 '}{status.message}
           </AlertDescription>
         </Alert>
